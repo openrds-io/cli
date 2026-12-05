@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openrds-cli"
+dynamic = ["version"]
+description = "The OpenRDS command line and Python client: managed PostgreSQL, MariaDB, Oracle and SQL Server databases, Linux machines and Object Storage on your own servers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "click>=8.1",
+    "requests>=2.31",
+    "websocket-client>=1.7",    # consoles and followed logs
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "psycopg[binary]>=3.2"]   # the tests also need openrds-api: requirements-dev.txt
+
+[project.scripts]
+openrds = "openrds_cli.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "openrds_cli.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["openrds_cli*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

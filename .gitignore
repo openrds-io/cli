@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+.env
+
+# lab credentials and state: never commit
+*.key
+*.crt
+*.pem
+openrds.db
+.DS_Store
