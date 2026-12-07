@@ -143,6 +143,22 @@ class OpenRDSClient:
     def remove_team_member(self, name: str, user: str) -> dict:
         return self._req("DELETE", f"/v1/teams/{name}/members/{user}")["team"]
 
+    def modify_team(self, name: str, customer_type: Optional[str] = None) -> dict:
+        """A superuser's change to a team: its customer type, which picks its price plan."""
+        body = {"customer_type": customer_type} if customer_type is not None else {}
+        return self._req("PATCH", f"/v1/teams/{name}", json=body)["team"]
+
+    # usage (openrds-api's GET /v1/usage): a team's month priced under its plan and the same on AWS RDS
+    def describe_usage(self, team: Optional[str] = None, month: Optional[str] = None,
+                       plan: Optional[str] = None) -> dict:
+        """`team`'s month (None: the caller's own team; the client's team isn't applied), `month` YYYY-MM (None: this
+        month); `plan` another price plan, for superusers."""
+        return self._req("GET", "/v1/usage", params={"team": team, "month": month, "plan": plan})["usage"]
+
+    def describe_team_usage(self, month: Optional[str] = None, plan: Optional[str] = None) -> dict:
+        """Every team's month in totals, for superusers; each under its own plan, or `plan`."""
+        return self._req("GET", "/v1/usage/teams", params={"month": month, "plan": plan})["usage"]
+
     # personal tokens: the caller's own
     def whoami(self) -> dict:
         return self._req("GET", "/v1/whoami")
@@ -159,9 +175,10 @@ class OpenRDSClient:
         return self._req("DELETE", f"/v1/tokens/{token_id}")["token"]
 
     def google_login(self, id_token: str, client_ip: Optional[str] = None) -> dict:
-        """Log in with Google: the ID token from Google's sign-in, checked by openrds-api; recorded like a password."""
+        """Log in with Google: the ID token from Google's sign-in, checked by openrds-api; recorded like a password.
+        {"user"}, or, signing up, {"choose_name" (a token), "email", "suggested"} for complete_sign_up."""
         body = {"id_token": id_token, **({"client_ip": client_ip} if client_ip else {})}
-        return self._req("POST", "/v1/auth/google", json=body)["user"]
+        return self._req("POST", "/v1/auth/google", json=body)
 
     def sign_in(self, name: str, password: str, client_ip: Optional[str] = None,
                 trusted_device: Optional[str] = None) -> dict:
@@ -212,12 +229,20 @@ class OpenRDSClient:
         """method: totp or sms."""
         return self._req("DELETE", f"/v1/users/{name}/2fa/{method}")["user"]
 
-    def email_start(self, email: str) -> str:
-        """Continue with email: "password" or "create"."""
-        return self._req("POST", "/v1/auth/email/start", json={"email": email})["next"]
+    def email_start(self, email: str) -> dict:
+        """Continue with email: {"next": "password" or "create", "sign_up": whether strangers may sign up}."""
+        return self._req("POST", "/v1/auth/email/start", json={"email": email})
 
-    def create_password(self, email: str, password: str) -> dict:
-        return self._req("POST", "/v1/auth/password/create", json={"email": email, "password": password})
+    def create_password(self, email: str, password: str, user_name: Optional[str] = None,
+                        client_ip: Optional[str] = None) -> dict:
+        body = {"email": email, "password": password, **({"user_name": user_name} if user_name else {}),
+                **({"client_ip": client_ip} if client_ip else {})}
+        return self._req("POST", "/v1/auth/password/create", json=body)
+
+    def complete_sign_up(self, token: str, user_name: str, client_ip: Optional[str] = None) -> dict:
+        """Signing up: the username chosen for a sign-up token (Google's choose_name, or a confirmed email's)."""
+        body = {"token": token, "user_name": user_name, **({"client_ip": client_ip} if client_ip else {})}
+        return self._req("POST", "/v1/auth/sign-up/complete", json=body)
 
     def verify_email(self, token: str) -> dict:
         return self._req("POST", "/v1/auth/email/verify", json={"token": token})

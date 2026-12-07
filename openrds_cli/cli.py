@@ -51,7 +51,9 @@ TABLES = {
     "operations": ["operation_id", "kind", "resource", "state", "attempts", "error"],
     "tokens": ["token_id", "token_name", "user_name", "created_at", "expires_at", "last_used_at", "expired"],
     "action_log": ["time", "actor", "kind", "action", "ok", "text", "detail", "ip"],
-    "teams": ["team_name", "personal", "members", "created_by", "created_at"],
+    "teams": ["team_name", "personal", "members", "created_by", "created_at", "customer_type"],
+    "usage_lines": ["resource", "kind", "meter", "detail", "quantity", "unit", "cost", "aws_cost"],
+    "team_usage": ["team", "customer_type", "plan", "cost", "aws_cost", "saving_pct", "missing_hours"],
 }
 
 
@@ -638,12 +640,72 @@ def create_team(ctx, name):
     emit(ctx, "team", client(ctx).create_team(name))
 
 
+@main.command("modify-team")
+@team_name_opt
+@click.option("--customer-type", type=click.Choice(["early-adopter", "reference", "standard"]),
+              help="What the team is billed as: its price plan.")
+@click.pass_context
+def modify_team(ctx, name, customer_type):
+    """Change a team: its customer type. Administrators only."""
+    emit(ctx, "team", client(ctx).modify_team(name, customer_type=customer_type))
+
+
 @main.command("describe-teams")
 @click.option("--team-name", "name", help="One team; else every team you can see.")
 @click.pass_context
 def describe_teams(ctx, name):
     """Your teams, with who is in each (an administrator sees every team)."""
     emit(ctx, "teams", client(ctx).describe_teams(name))
+
+
+month_opt = click.option("--month", help="YYYY-MM.  [default: this month]")
+plan_opt = click.option("--plan", help="Price it under this plan instead (early-adopter, reference, standard, "
+                                       "aws-rds). Administrators only.")
+
+
+def _money(x: float) -> str:
+    """Dollars to the cent; an amount under half a cent but more than nothing is "<$0.01", not "$0.00"."""
+    return "<$0.01" if 0 < x < 0.005 else f"${x:.2f}"
+
+
+@main.command("describe-usage")
+@team_opt
+@month_opt
+@plan_opt
+@click.pass_context
+def describe_usage(ctx, month, plan):
+    """A team's month of usage (--team, else your own team), priced under its plan beside the same on AWS RDS."""
+    u = client(ctx).describe_usage(team=ctx.obj.get("team"), month=month, plan=plan)
+    if ctx.obj["output"] == "json":
+        emit(ctx, "usage", u)
+        return
+    emit(ctx, "usage_lines", u["lines"])
+    if ctx.obj["output"] == "text":   # text is for scripts: the lines alone
+        return
+    t = u["totals"]
+    pct = int(t.get("saving_pct") or 0)
+    saving = f"  you save {pct}%" if pct > 0 else ""
+    click.echo(f"\n{u['team']} {u['month']} ({u['plan']}): Total: {_money(t['cost'])}  "
+               f"AWS RDS: {_money(t['aws_cost'])} for {_money(t['compared_cost'])} of it{saving}")
+    n = len(u.get("missing_hours") or [])
+    if n == 1:
+        click.echo("1 hour has no usage recorded; the totals leave it out.")
+    elif n:
+        click.echo(f"{n} hours have no usage recorded; the totals leave them out.")
+    click.echo(f"AWS RDS: {u['aws']['region']} on-demand, Single-AZ, prices checked {u['aws']['checked_at']}.")
+
+
+@main.command("describe-team-usage")
+@month_opt
+@plan_opt
+@click.pass_context
+def describe_team_usage(ctx, month, plan):
+    """Every team's month in totals, each under its own plan (or --plan). Administrators only."""
+    u = client(ctx).describe_team_usage(month=month, plan=plan)
+    if ctx.obj["output"] == "json":
+        emit(ctx, "usage", u)
+    else:
+        emit(ctx, "team_usage", u["teams"])
 
 
 @main.command("delete-team")
