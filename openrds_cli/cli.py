@@ -51,6 +51,7 @@ TABLES = {
     "operations": ["operation_id", "kind", "resource", "state", "attempts", "error"],
     "tokens": ["token_id", "token_name", "user_name", "created_at", "expires_at", "last_used_at", "expired"],
     "action_log": ["time", "actor", "kind", "action", "ok", "text", "detail", "ip"],
+    "objects": ["key", "size", "last_modified"],
     "teams": ["team_name", "personal", "members", "created_by", "created_at", "customer_type"],
     "usage_lines": ["resource", "kind", "meter", "detail", "quantity", "unit", "cost", "aws_cost"],
     "team_usage": ["team", "customer_type", "plan", "cost", "aws_cost", "saving_pct", "missing_hours"],
@@ -213,6 +214,8 @@ team_opt = click.option("--team", envvar="OPENRDS_TEAM", expose_value=False, cal
 @click.option("--daily-backup-hour-utc", type=click.IntRange(0, 23), help="The daily backup's hour (UTC).")
 @click.option("--daily-backup-retention-days", type=click.IntRange(1, 35),
               help="How many days each daily backup is kept (default 3).")
+@click.option("--daily-backup-time-zone", help="Your time zone (e.g. America/New_York): daily backups are named, "
+              "and their hour shown, in it. Default UTC.")
 @click.pass_context
 def create_db_instance(ctx, ident, location, master_user_password, tags, **kw):
     if not master_user_password:
@@ -248,6 +251,8 @@ def describe_db_instances(ctx, ident, location):
 @click.option("--daily-backup-hour-utc", type=click.IntRange(0, 23), help="The daily backup's hour (UTC).")
 @click.option("--daily-backup-retention-days", type=click.IntRange(1, 35),
               help="How many days each daily backup is kept (default 3).")
+@click.option("--daily-backup-time-zone", help="Your time zone (e.g. America/New_York): daily backups are named, "
+              "and their hour shown, in it. Default UTC.")
 @click.pass_context
 def modify_db_instance(ctx, ident, **kw):
     emit(ctx, "db_instance", client(ctx).modify_db_instance(ident, **drop_none(**kw)))
@@ -436,6 +441,97 @@ def describe_db_snapshots(ctx, db_snapshot_identifier, ident, snapshot_type):
 @click.pass_context
 def delete_db_snapshot(ctx, db_snapshot_identifier):
     emit(ctx, "db_snapshot", client(ctx).delete_db_snapshot(db_snapshot_identifier))
+
+
+# --------------------------------------------------------------------------
+# object storage
+# --------------------------------------------------------------------------
+bucket_opt = click.option("--bucket-name", "bucket", required=True)
+
+
+@main.command("create-bucket")
+@team_opt
+@bucket_opt
+@click.option("--tags", multiple=True, help="Key=k,Value=v or k=v (repeatable)")
+@click.pass_context
+def create_bucket(ctx, bucket, tags):
+    """An S3 compatible bucket in the Object Storage location."""
+    emit(ctx, "bucket", client(ctx).create_bucket(bucket, tags_opt(tags)))
+
+
+@main.command("describe-buckets")
+@team_opt
+@click.option("--bucket-name", "bucket")
+@click.option("--include-managed", is_flag=True, help="Also list openrds's own buckets.")
+@click.pass_context
+def describe_buckets(ctx, bucket, include_managed):
+    emit(ctx, "buckets", client(ctx).describe_buckets(bucket, include_managed))
+
+
+@main.command("describe-bucket-usage")
+@bucket_opt
+@click.pass_context
+def describe_bucket_usage(ctx, bucket):
+    emit(ctx, "usage", client(ctx).describe_bucket_usage(bucket))
+
+
+@main.command("delete-bucket")
+@bucket_opt
+@click.pass_context
+def delete_bucket(ctx, bucket):
+    """Delete an empty bucket."""
+    emit(ctx, "bucket", client(ctx).delete_bucket(bucket))
+
+
+@main.command("create-bucket-key")
+@bucket_opt
+@click.option("--key-name", required=True)
+@click.option("--role", type=click.Choice(["read-write", "read-only"]), default="read-only", show_default=True)
+@click.pass_context
+def create_bucket_key(ctx, bucket, key_name, role):
+    """An access key for a bucket. The secret key is shown this once."""
+    emit(ctx, "key", client(ctx).create_bucket_key(bucket, key_name, role))
+
+
+@main.command("describe-bucket-keys")
+@team_opt
+@click.option("--bucket-name", "bucket", help="One bucket's keys; every bucket's when left out.")
+@click.pass_context
+def describe_bucket_keys(ctx, bucket):
+    emit(ctx, "keys", client(ctx).describe_bucket_keys(bucket))
+
+
+@main.command("delete-bucket-key")
+@bucket_opt
+@click.option("--key-name", required=True)
+@click.pass_context
+def delete_bucket_key(ctx, bucket, key_name):
+    emit(ctx, "result", client(ctx).delete_bucket_key(bucket, key_name))
+
+
+@main.command("describe-bucket-objects")
+@bucket_opt
+@click.option("--prefix", default="", help="A folder, e.g. docs/. Left out: the top of the bucket.")
+@click.option("--starting-token", help="The next_token of the page before.")
+@click.pass_context
+def describe_bucket_objects(ctx, bucket, prefix, starting_token):
+    """One page of a bucket's objects, one folder at a time: the folders under --prefix come first (keys ending
+    in /), then its objects. In json, next_token is there when there is another page."""
+    page = client(ctx).list_objects(bucket, prefix, starting_token)
+    if ctx.obj["output"] == "json":
+        emit(ctx, "listing", {"folders": page["folders"], "objects": page["objects"], "next_token": page.get("next")})
+        return
+    emit(ctx, "objects", [{"key": f, "size": None, "last_modified": None} for f in page["folders"]] + page["objects"])
+    if page.get("next"):
+        click.echo(f"more: --starting-token {page['next']}", err=True)
+
+
+@main.command("delete-bucket-object")
+@bucket_opt
+@click.option("--key", required=True, help="The object's whole key, e.g. docs/report.pdf.")
+@click.pass_context
+def delete_bucket_object(ctx, bucket, key):
+    emit(ctx, "result", client(ctx).delete_object(bucket, key))
 
 
 # --------------------------------------------------------------------------
@@ -1083,10 +1179,12 @@ backup_opt = click.option("--backup-identifier", "bid", required=True)
 @main.command("create-backup")
 @click.option("--db-instance-identifier", "db", required=True,
               help="A PostgreSQL database to back up (pg_dump of its database).")
+@click.option("--time-zone", help="Your time zone (e.g. America/New_York), which the backup is named in. Default: "
+              "the database's daily backup time zone, else UTC.")
 @click.pass_context
-def create_backup(ctx, db):
+def create_backup(ctx, db, time_zone):
     """A database backup into Object Storage, kept until deleted. (Machines have snapshots.)"""
-    emit(ctx, "backup", client(ctx).create_backup("db-instance", db))
+    emit(ctx, "backup", client(ctx).create_backup("db-instance", db, time_zone))
 
 
 @main.command("describe-backups")
@@ -1119,16 +1217,21 @@ def delete_backup(ctx, bid):
     emit(ctx, "backup", client(ctx).delete_backup(bid))
 
 
-@main.command("describe-workers")
-@click.option("--worker-name", help="One worker in full: also its threads, the jobs it is running now, and, on "
-              "the one with the periodic role, each loop's last and next run and each database's next daily backup.")
+@main.command("describe-worker")
 @click.pass_context
-def describe_workers(ctx, worker_name):
-    """The running job workers, and which one runs the periodic loops (daily backups, drift checks, metrics)."""
-    if worker_name:
-        emit(ctx, "worker", client(ctx).describe_worker(worker_name))
-        return
-    emit(ctx, "workers", client(ctx).describe_workers())
+def describe_worker(ctx):
+    """The server's job worker: its threads, the jobs it is running now, each periodic loop's last and next run
+    (daily backups, drift checks, metrics, usage) and each database's next daily backup."""
+    emit(ctx, "worker", client(ctx).describe_worker())
+
+
+@main.command("run-daily-backup-pass")
+@click.option("--as-of", help="The time to run it as of, in UTC, e.g. 2026-12-09T03:00:00Z (default: now).")
+@click.pass_context
+def run_daily_backup_pass(ctx, as_of):
+    """Dev and lab installs only (testing: clock: true in openrds.yaml): run the daily backup pass as of another time,
+    to watch daily backups being made and expiring without waiting. Administrators only."""
+    emit(ctx, "daily_backup_pass", client(ctx).run_daily_backup_pass(as_of))
 
 
 # LAN pool backups: how many of each workstation's backups the
@@ -1213,8 +1316,11 @@ def describe_action_log(ctx, kinds, actor, ok, resource_id, since, until, limit,
 @main.command("describe-version")
 @click.pass_context
 def describe_version(ctx):
-    """The API's version at --endpoint, and this command's. Needs no token."""
-    emit(ctx, "version", {"api": client(ctx).describe_version(), "cli": __version__})
+    """The API's version at --endpoint, this command's, and the address users reach the install at (when it set one).
+    Needs no token."""
+    s = client(ctx).describe_server()
+    emit(ctx, "version", {"api": s["version"], "cli": __version__,
+                          **({"console_url": s["console_url"]} if s.get("console_url") else {})})
 
 
 @main.command("describe-db-engines")
@@ -1398,6 +1504,8 @@ def _sc_waiter(name: str, opt: str, fetch, ok_status: Optional[str], gone_ok: bo
 _SC, _SCSNAP = "--system-container-identifier", "--system-container-snapshot-identifier"
 _sc_waiter("backup-available", "--backup-identifier", lambda c, b: c.describe_backups(b)[0], "available", False)
 _sc_waiter("backup-deleted", "--backup-identifier", lambda c, b: c.describe_backups(b)[0], None, True)
+_sc_waiter("bucket-available", "--bucket-name", lambda c, b: c.describe_buckets(b)[0], "available", False)
+_sc_waiter("bucket-deleted", "--bucket-name", lambda c, b: c.describe_buckets(b)[0], None, True)
 _sc_waiter("system-container-available", _SC, lambda c, i: c.describe_system_containers(i)[0], "available", False)
 _sc_waiter("system-container-stopped", _SC, lambda c, i: c.describe_system_containers(i)[0], "stopped", False)
 _sc_waiter("system-container-deleted", _SC, lambda c, i: c.describe_system_containers(i)[0], None, True)

@@ -3,7 +3,7 @@
 <p align="center"><b>Managed databases on your own servers, from your terminal.</b></p>
 
 <p align="center">
-<a href="#install">Install</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#sign-in">Sign in</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#databases">Databases</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#machines">Machines</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#the-python-client">Python</a>
+<a href="#install">Install</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#sign-in">Sign in</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#databases">Databases</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#machines">Machines</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#object-storage">Object Storage</a>&nbsp;&nbsp;•&nbsp;&nbsp;<a href="#the-python-client">Python</a>
 </p>
 
 `openrds` is the command line for OpenRDS. Everything the [web console](https://github.com/openrds-io/console)
@@ -22,6 +22,7 @@ openrds open-db-instance-console --db-instance-identifier orders
 |--------------------|-------------------------------------------------------------------------------------|
 | **Databases**      | PostgreSQL, MariaDB, Oracle and SQL Server. Replicas, snapshots, backups, point-in-time restore. |
 | **Machines**       | Linux machines you SSH into, or open a shell on from your terminal.                 |
+| **Object Storage** | S3-compatible buckets, with access keys of their own.                               |
 
 ## Contents
 
@@ -31,6 +32,7 @@ openrds open-db-instance-console --db-instance-identifier orders
 4. [Databases](#databases)
 5. [Snapshots, backups and restores](#snapshots-backups-and-restores)
 6. [Machines](#machines)
+7. [Object Storage](#object-storage)
 8. [Activity and tags](#activity-and-tags)
 9. [Users](#users)
 10. [Teams](#teams)
@@ -222,6 +224,26 @@ openrds open-system-container-console --system-container-identifier web1     # a
 | `import-ssh-key` | Keep one of your own public keys |
 | `describe-ssh-keys`, `modify-ssh-key`, `delete-ssh-key` | Your SSH keys |
 
+## Object Storage
+
+Buckets work with any S3 tool. Give each tool an access key of its own.
+
+```bash
+openrds create-bucket --bucket-name logs
+openrds create-bucket-key --bucket-name logs --key-name shipper --role read-write   # the secret is shown once
+openrds -o table describe-bucket-objects --bucket-name logs --prefix 2026/
+```
+
+| Command | What it does |
+|---|---|
+| `create-bucket`, `describe-buckets`, `delete-bucket` | Buckets (a bucket must be empty to delete it) |
+| `describe-bucket-usage` | How much a bucket holds |
+| `create-bucket-key`, `describe-bucket-keys`, `delete-bucket-key` | Access keys, read-only or read-write |
+| `describe-bucket-objects` | A bucket's folders and files, one folder at a time |
+| `delete-bucket-object` | Delete a file |
+
+Uploading and downloading files is for your S3 tools, or the console.
+
 ## Activity and tags
 
 Every change made through the console, the command line or a script is recorded, with who made it.
@@ -302,7 +324,7 @@ except OpenRDSClientError as e:      # e.message_code is the error's code, such 
 | Command | What it does |
 |---|---|
 | `describe-operations`, `describe-operation` | The jobs behind each change, and their errors |
-| `describe-workers` | The server's job workers |
+| `describe-worker` | The server's job worker and what it is doing |
 | `describe-lan-pool-workstations`, `modify-lan-pool-workstation`, `reset-lan-pool-workstation` | Backup retention for workstations on the LAN pool |
 
 </details>

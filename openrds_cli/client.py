@@ -27,10 +27,12 @@ class OpenRDSClientError(Exception):
 # Things made from a resource (snapshots, backups, replicas, restores, keys) take its team, so their
 # creates are not here; nor is a fetch of one resource by its name.
 TEAM_CREATES = frozenset({"/v1/db-instances", "/v1/db-parameter-groups", "/v1/secrets/ssh-keys", "/v1/system-containers",
+                          "/v1/buckets",
                           })
 TEAM_LISTS = frozenset({"/v1/db-instances", "/v1/db-snapshots", "/v1/db-parameter-groups", "/v1/secrets/ssh-keys",
                         "/v1/system-containers", "/v1/system-container-snapshots", "/v1/backups",
                         "/v1/events", "/v1/operations", "/v1/activity",
+                        "/v1/buckets", "/v1/bucket-keys",
                         })
 # A list about one resource (its snapshots, backups, events, operations or activity) is not narrowed by the team
 # default: the resource already says which team, and it may be another of the caller's.
@@ -87,7 +89,11 @@ class OpenRDSClient:
 
     def describe_version(self) -> str:
         """The API's version (answered without a token)."""
-        return self._req("GET", "/v1/version")["version"]
+        return self.describe_server()["version"]
+
+    def describe_server(self) -> dict:
+        """The API's version and, when its install set one, console_url: the address users reach it at (no token)."""
+        return self._req("GET", "/v1/version")
 
     def describe_engines(self) -> list[dict]:
         """Each engine's label and fixed facts (Oracle's port, admin user, limits, ...)."""
@@ -307,9 +313,10 @@ class OpenRDSClient:
                                                          "resource_id": resource_id, "limit": limit, "offset": offset})
 
     # backups
-    def create_backup(self, source_type: str, source_identifier: str) -> dict:
-        return self._req("POST", "/v1/backups", json={"source_type": source_type,
-                                                      "source_identifier": source_identifier})["backup"]
+    def create_backup(self, source_type: str, source_identifier: str, time_zone: Optional[str] = None) -> dict:
+        """A backup now, named in `time_zone` (the user's own, e.g. America/New_York; else the database's, else UTC)."""
+        body = {"source_type": source_type, "source_identifier": source_identifier}
+        return self._req("POST", "/v1/backups", json=dict(body, time_zone=time_zone) if time_zone else body)["backup"]
 
     def describe_backups(self, bid: Optional[str] = None, source_type: Optional[str] = None,
                          source_identifier: Optional[str] = None) -> list[dict]:
@@ -323,6 +330,70 @@ class OpenRDSClient:
 
     def restore_db_instance_from_backup(self, bid: str, **kw) -> dict:
         return self._req("POST", f"/v1/backups/{bid}/actions/restore", json=kw)["db_instance"]
+
+    # object storage
+    def create_bucket(self, name: str, tags: Optional[dict] = None) -> dict:
+        return self._req("POST", "/v1/buckets", json={"bucket_name": name, "tags": tags or {}})["bucket"]
+
+    def describe_buckets(self, name: Optional[str] = None, include_managed: bool = False) -> list[dict]:
+        if name:
+            return [self._req("GET", f"/v1/buckets/{name}")["bucket"]]
+        return self._req("GET", "/v1/buckets", params={"include_managed": include_managed or None})["buckets"]
+
+    def delete_bucket(self, name: str) -> dict:
+        return self._req("DELETE", f"/v1/buckets/{name}")["bucket"]
+
+    def describe_bucket_usage(self, name: str) -> dict:
+        return self._req("GET", f"/v1/buckets/{name}/usage")["usage"]
+
+    def create_bucket_key(self, bucket: str, key_name: str, role: str = "read-only") -> dict:
+        return self._req("POST", f"/v1/buckets/{bucket}/keys", json={"key_name": key_name, "role": role})["key"]
+
+    def describe_bucket_keys(self, bucket: Optional[str] = None) -> list[dict]:
+        if bucket:
+            return self._req("GET", f"/v1/buckets/{bucket}/keys")["keys"]
+        return self._req("GET", "/v1/bucket-keys")["keys"]
+
+    def delete_bucket_key(self, bucket: str, key_name: str) -> dict:
+        return self._req("DELETE", f"/v1/buckets/{bucket}/keys/{key_name}")
+
+    def list_objects(self, bucket: str, prefix: str = "", token: Optional[str] = None) -> dict:
+        return self._req("GET", f"/v1/buckets/{bucket}/objects", params={"prefix": prefix or None, "token": token})[
+            "listing"]
+
+    def put_object(self, bucket: str, key: str, data, content_type: str = "application/octet-stream") -> dict:
+        """`data`: bytes, or a readable binary file (sent streamed)."""
+        import json as _json
+        body, _ = self._raw("PUT", f"/v1/buckets/{bucket}/objects/{quote(key)}", data=data, content_type=content_type)
+        return _json.loads(body)["object"]
+
+    def get_object(self, bucket: str, key: str) -> tuple[bytes, str]:
+        return self._raw("GET", f"/v1/buckets/{bucket}/objects/{quote(key)}")
+
+    def stream_object(self, bucket: str, key: str, chunk_size: int = 1 << 20):
+        """(an iterator of the object's bytes, its content type), streamed; nothing is held whole in memory."""
+        try:
+            r = self.s.get(self.endpoint + f"/v1/buckets/{bucket}/objects/{quote(key)}", stream=True,
+                           timeout=self.timeout)
+        except requests.RequestException as e:
+            raise OpenRDSClientError(0, "ConnectionError", f"cannot reach {self.endpoint}: {e}") from e
+        if r.status_code >= 400:
+            try:
+                err = (r.json() or {}).get("error") or {}
+            except ValueError:
+                err = {}
+            r.close()
+            raise OpenRDSClientError.of(r.status_code, err, r.reason)
+
+        def chunks():
+            try:
+                yield from r.iter_content(chunk_size)
+            finally:
+                r.close()
+        return chunks(), r.headers.get("Content-Type", "application/octet-stream")
+
+    def delete_object(self, bucket: str, key: str) -> dict:
+        return self._req("DELETE", f"/v1/buckets/{bucket}/objects/{quote(key)}")
 
     # instances
     def create_db_instance(self, **kw) -> dict:
@@ -519,14 +590,15 @@ class OpenRDSClient:
                                                       "source_identifier": source_identifier,
                                                       "max_records": max_records})["events"]
 
-    def describe_workers(self) -> list[dict]:
-        """The running workers: name, host, started_at, last_seen, alive, periodic (runs the periodic loops)."""
-        return self._req("GET", "/v1/workers")["workers"]
+    def describe_worker(self) -> dict:
+        """The server's job worker: name, host, started_at, threads, running (its jobs now), loops (its periodic loops'
+        last and next runs) and daily_backups (each database's next daily backup)."""
+        return self._req("GET", "/v1/worker")["worker"]
 
-    def describe_worker(self, name: str) -> dict:
-        """One worker: as in describe_workers, plus threads, running (its jobs now), loops (its periodic loops' last and
-        next runs) and daily_backups (each database's next daily backup); the last two on the periodic worker only."""
-        return self._req("GET", f"/v1/workers/{name}")["worker"]
+    def run_daily_backup_pass(self, as_of: Optional[str] = None) -> dict:
+        """The daily backup pass as of `as_of` (e.g. "2026-12-09T03:00:00Z"; now when None): the test clock of a dev
+        or lab install, for administrators. as_of, started (the backups it started), expired (those it deleted)."""
+        return self._req("POST", "/v1/daily-backup-pass", json={"as_of": as_of} if as_of else {})
 
     def list_operations(self, resource: Optional[str] = None, state: Optional[list[str]] = None,
                         max_records: int = 100) -> list[dict]:
