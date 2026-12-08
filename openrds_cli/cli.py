@@ -199,7 +199,7 @@ team_opt = click.option("--team", envvar="OPENRDS_TEAM", expose_value=False, cal
 @click.option("--db-name")
 @click.option("--port", type=int, help="Default: 5432 (oracle: 1521, mariadb: 3306, sqlserver: 1433).")
 @click.option("--multi-az/--no-multi-az", default=False)
-@click.option("--backup-retention-period", type=int, default=7, show_default=True)
+@click.option("--backup-retention-period", type=int, default=2, show_default=True)
 @click.option("--db-parameter-group-name")
 @click.option("--publicly-accessible/--no-publicly-accessible", default=False,
               help="Publish it on a port of the location's public address: reachable from outside the location's "
