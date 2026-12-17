@@ -2,12 +2,14 @@
 (~/.config/openrds/credentials, mode 0600). One token per endpoint. OPENRDS_TOKEN or --token always win."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Optional
 
 SERVICE = "openrds"
@@ -33,10 +35,20 @@ def _read_file() -> dict:
 def _write_file(data: dict) -> None:
     path = _file()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=2)
-    os.chmod(path, 0o600)
+    # Write a sibling temp file and atomically swap it in, so an interrupted write (Ctrl-C, crash, full
+    # disk, a concurrent CLI) can never truncate or corrupt the existing credentials for every endpoint.
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".credentials-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def load(endpoint: str) -> Optional[str]:

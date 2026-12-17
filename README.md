@@ -116,8 +116,8 @@ openrds -o table describe-db-instances
 ```
 
 PostgreSQL is the default engine. `--engine mariadb` makes a MariaDB 11.8 database, and `--engine oracle
---accept-license` an Oracle AI Database 26ai Free one, and `--engine sqlserver --accept-license` a SQL Server 2025
-Express one. `describe-locations` lists where databases can go, and
+--accept-license` an Oracle 26ai Free one, and `--engine sqlserver --accept-license` a SQL Server
+2025 Standard one; `--accept-license` confirms you accept Oracle's Free Use Terms, or hold a SQL Server license. `describe-locations` lists where databases can go, and
 `describe-orderable-db-instance-options --location localhost` the sizes on offer there.
 
 **Connect from your terminal.** `open-db-instance-console` opens psql (PostgreSQL), mariadb (MariaDB), SQL*Plus (Oracle) or sqlcmd (SQL Server) on the
@@ -292,6 +292,56 @@ openrds create-db-instance --db-instance-identifier orders --location localhost 
 OPENRDS_TEAM=ops openrds -o table describe-db-instances
 ```
 
+## A default location
+
+`--location` can be left out. A command that needs a location takes the first of these that is set:
+
+1. `--location NAME`
+2. `OPENRDS_LOCATION=NAME`
+3. `location = "NAME"` in `~/.config/openrds/config` (TOML; `$XDG_CONFIG_HOME/openrds/config` when that is set)
+4. the server's own `default_location` (in openrds-api's config; `openrds describe-locations` shows it as `default`)
+
+```bash
+echo 'location = "metro1"' >> ~/.config/openrds/config
+openrds create-db-instance --db-instance-identifier orders ...        # goes to metro1
+```
+
+With none of the four, a create is refused and says which locations there are.
+
+## Metros
+
+A location can say where it is: a metro, an IATA code (`NYC`, `LON`, `CMH`; a city with several airports takes its
+metro code). `describe-locations` then shows the metro, its country, flag and global region; `describe-metros` lists
+every metro and the locations placed in it. Administrators add and remove metros:
+
+```bash
+openrds describe-metros
+openrds create-metro --metro YOW --name Ottawa --country CA --latitude 45.3225 --longitude -75.6692
+openrds delete-metro --metro YOW
+```
+
+## Locations
+
+Administrators add Incus servers and clusters as locations without editing `openrds.yaml`. On the Incus server make a
+trust token, then give it to OpenRDS; OpenRDS makes its own key, has Incus trust it, and finds the cluster's hosts:
+
+```bash
+incus config trust add openrds-lab-nyc                       # on the Incus server: prints the token
+openrds create-location --location lab-nyc --trust-token <token> --metro NYC --hosting PRIVATE
+openrds describe-location --location lab-nyc                 # its hosts and what is in it
+openrds modify-location --location lab-nyc --description "Lab, New York"
+openrds delete-location --location lab-nyc                   # only when nothing is in it
+```
+
+A location with things in it can be **detached**: OpenRDS lets go of it, and every database and machine keeps running
+where it is, to be run by hand. `describe-location-inventory` lists them, with their instance names, endpoints and ports.
+Locations in `openrds.yaml` are shown too, but can only be changed there (deleting one detaches it).
+
+```bash
+openrds detach-location --location lab-nyc
+openrds describe-location-inventory --location lab-nyc
+```
+
 Snapshots, backups, read replicas, restores and bucket keys go in their source's team, so the commands that make them
 take no `--team`. Tables show each resource's team, and `whoami` shows yours.
 
@@ -300,6 +350,27 @@ take no `--team`. Tables show each resource's team, and `whoami` shows yours.
 | `describe-teams` | Your teams and who is in each (every team, for an administrator) |
 | `create-team`, `delete-team` | Make a shared team, or delete one that owns nothing (administrators) |
 | `add-team-member`, `remove-team-member` | Put a user in a team, or take them out (administrators) |
+
+
+## Cloud hosts
+
+Administrators can have OpenRDS make the servers too: add a cloud account, see what a host costs, and create one
+host, or three that form a Multi-AZ cluster. Each becomes a location with no token to paste. Only AWS is offered so
+far. The secret key is checked, sealed on the server and never shown again; `--secret-key -` reads it from standard
+input, and it is asked for if left out.
+
+```bash
+openrds create-cloud-account --name aws-lab --provider aws --access-key AKIA... --secret-key -
+openrds describe-cloud-options --account aws-lab --region us-east-1      # sizes with their hourly price
+openrds create-cloud-hosts --account aws-lab --region us-east-1 --size t3.small --name lab-aws --count 1
+openrds describe-cloud-hosts                                              # creating, setting-up, ready, failed
+openrds delete-cloud-host --host <id> --confirm lab-aws-1                 # the name back; a cluster's by its own name
+```
+
+`create-cloud-hosts` shows the price per hour first and asks before it creates anything (`--yes` skips the question,
+not the price). A failed host keeps what exists so it can be tried again (`retry-cloud-host`) or destroyed;
+`describe-cloud-hosts` also names machines at the cloud that are tagged for OpenRDS but have no record. Destroying a
+host is refused while its location holds databases or machines.
 
 ## The Python client
 

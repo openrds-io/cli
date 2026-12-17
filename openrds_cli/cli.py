@@ -16,12 +16,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import time
 from typing import Any, Optional
 
 import click
 
 from . import __version__
+from . import config as settings
 from . import credentials
 from .client import OpenRDSClient, OpenRDSClientError
 
@@ -30,13 +33,14 @@ from .client import OpenRDSClient, OpenRDSClientError
 # --------------------------------------------------------------------------
 TABLES = {
     "db_instances": ["db_instance_identifier", "team", "location", "status", "db_instance_class", "engine_version",
-                     "allocated_storage", "endpoint", "read_replica_source_db_instance_identifier"],
+                     "allocated_storage", "multi_az", "endpoint", "read_replica_source_db_instance_identifier"],
     "db_snapshots": ["db_snapshot_identifier", "team", "db_instance_identifier", "snapshot_type", "status",
                      "allocated_storage", "snapshot_create_time"],
     "db_parameter_groups": ["db_parameter_group_name", "team", "db_parameter_group_family", "description"],
     "parameters": ["parameter_name", "parameter_value", "source", "apply_type", "data_type", "allowed_values"],
     "locations": ["location", "provider", "capabilities", "health"],
     "db_engine_versions": ["engine", "engine_version", "db_parameter_group_family", "default", "locations"],
+    "db_extensions": ["name", "preload_library", "preload_required", "create"],
     "orderable_db_instance_options": ["instance_class", "vcpu", "memory_gib", "provider_sku", "multi_az_capable",
                                       "read_replica_capable", "engine_versions"],
     "events": ["date", "source_type", "source_identifier", "message"],
@@ -55,6 +59,7 @@ TABLES = {
     "teams": ["team_name", "personal", "members", "created_by", "created_at", "customer_type"],
     "usage_lines": ["resource", "kind", "meter", "detail", "quantity", "unit", "cost", "aws_cost"],
     "team_usage": ["team", "customer_type", "plan", "cost", "aws_cost", "saving_pct", "missing_hours"],
+    "invoices": ["number", "team", "month", "issued_at", "plan", "cost", "aws_cost", "saving_pct"],
 }
 
 
@@ -98,9 +103,10 @@ def _parse_kv_list(values: tuple[str, ...], kind: str) -> list[dict]:
     """Accept `Key=a,Value=b` or `a=b` shorthand."""
     out = []
     for v in values:
-        if "," in v or v.startswith(("Key=", "ParameterName=")):
-            item = dict(p.split("=", 1) for p in v.split(",") if "=" in p)
-            out.append(item)
+        if v.startswith(("Key=", "ParameterName=")):
+            # split only at a comma that starts a known field, so a value may hold commas (a preload list)
+            parts = re.split(r",(?=(?:Key|Value|ParameterName|ParameterValue|ApplyMethod)=)", v)
+            out.append(dict(p.split("=", 1) for p in parts if "=" in p))
         elif "=" in v:
             k, val = v.split("=", 1)
             out.append({"Key": k, "Value": val} if kind == "tag" else {"ParameterName": k, "ParameterValue": val})
@@ -174,6 +180,36 @@ team_opt = click.option("--team", envvar="OPENRDS_TEAM", expose_value=False, cal
                         help="The team: a create goes in it, a list shows only its (not a list about one resource, nor a fetch "
                              "by name). Default: OPENRDS_TEAM, else your own team (a create) or all your teams (a list).")
 
+def _location(ctx, param, value):
+    """--location, else OPENRDS_LOCATION (click did that), else the config file's; None: the server's default."""
+    if value is not None:
+        return value
+    try:
+        return settings.location()
+    except settings.ConfigError as e:
+        raise click.UsageError(str(e))
+
+
+# Where a create goes (or which location's options are listed): --location, else OPENRDS_LOCATION, else the
+# config file's `location`, else the server's default_location.
+location_opt = click.option("--location", envvar="OPENRDS_LOCATION", callback=_location,
+                            help="Target location (see describe-locations). Default: OPENRDS_LOCATION, else `location` in "
+                                 "~/.config/openrds/config, else the server's default.")
+
+
+def _location_or_default(ctx, location):
+    """A location for a command that needs one in its URL: the one given, else the one the server marks default,
+    else the only one there is."""
+    if location:
+        return location
+    locs = client(ctx).describe_locations()
+    pick = next((x["location"] for x in locs if x.get("default")), None) or (locs[0]["location"] if len(locs) == 1 else None)
+    if not pick:
+        raise click.UsageError("no location: give --location, set OPENRDS_LOCATION or `location` in "
+                               f"{settings.path()} (one of: {', '.join(x['location'] for x in locs) or 'none'})")
+    return pick
+
+
 # --------------------------------------------------------------------------
 # instances
 # --------------------------------------------------------------------------
@@ -182,18 +218,18 @@ team_opt = click.option("--team", envvar="OPENRDS_TEAM", expose_value=False, cal
 @main.command("create-db-instance")
 @team_opt
 @ident_opt
-@click.option("--location", required=True, help="Target location (see describe-locations).")
-@click.option("--db-instance-class", help="Default: db.micro (oracle, sqlserver: db.medium).")
+@location_opt
+@click.option("--db-instance-class", help="Default: db.micro (oracle: db.small, sqlserver: db.medium).")
 @click.option("--engine", type=click.Choice(["postgres", "oracle", "mariadb", "sqlserver"]), default="postgres",
               show_default=True,
-              help="oracle: Oracle 26ai Free (db.medium, 25+ GiB, SYSTEM, FREEPDB1, port 1521). "
+              help="oracle: Oracle 26ai Free (db.small or db.medium, 20+ GiB, admin, FREEPDB1, port 1521; Oracle keeps at most 12 GB of data). "
                    "mariadb: MariaDB 11.8 (root, port 3306). "
-                   "sqlserver: SQL Server 2025 Express (db.medium, 10+ GiB, sa, port 1433).")
+                   "sqlserver: SQL Server 2025 Standard (db.medium and up, 20+ GiB, admin, port 1433).")
 @click.option("--accept-license", is_flag=True,
-              help="Accept the engine's license terms (needed for --engine oracle and --engine sqlserver).")
+              help="Confirm you accept the engine's license terms (Oracle Free Use Terms; SQL Server's own license).")
 @click.option("--engine-version")
-@click.option("--allocated-storage", type=int, help="GiB. Default: 10 (oracle: 25).")
-@click.option("--master-username", help="Default: dbmaster (oracle: SYSTEM, mariadb: root, sqlserver: sa).")
+@click.option("--allocated-storage", type=int, help="GiB. Default: 10 (oracle: 20, sqlserver: 20).")
+@click.option("--master-username", help="Default: dbmaster (oracle: admin, mariadb: root, sqlserver: admin).")
 @click.option("--master-user-password", envvar="OPENRDS_MASTER_PASSWORD",
               help="Or OPENRDS_MASTER_PASSWORD; prompted if omitted.")
 @click.option("--db-name")
@@ -282,12 +318,37 @@ _action_cmd("stop-db-instance", "stop", "Stop an instance.")
 _action_cmd("promote-read-replica", "promote", "Promote a read replica to a standalone instance.")
 
 
+
+
+
+@main.command("describe-db-creation-log")
+@ident_opt
+@click.option("--follow", "-f", is_flag=True, help="Keep reading until the create has ended (about every 2 seconds).")
+@click.pass_context
+def describe_db_creation_log(ctx, ident, follow):
+    """What a database's create printed, step by step: the text itself, unless --output json is given (one read).
+    Kept after the create, so a failure can be read later."""
+    from click.core import ParameterSource
+    c, after = client(ctx), 0
+    asked = ctx.find_root().get_parameter_source("output") != ParameterSource.DEFAULT
+    if asked and ctx.obj["output"] == "json" and not follow:
+        emit(ctx, "creation_log", c.describe_db_creation_log(ident))
+        return
+    while True:
+        got = c.describe_db_creation_log(ident, after)
+        click.echo(got["text"], nl=False)
+        after = got["next_offset"]
+        if not follow or got["done"]:
+            return
+        time.sleep(2)
+
+
 @main.command("describe-db-log-files")
 @ident_opt
 @click.pass_context
-def describe_db_log_files(ctx, ident):
+def describe_db_log_files(ctx, ident, **zone):
     """A PostgreSQL database's log files: the one being written, then the weeks before (the oldest compressed)."""
-    emit(ctx, "log_files", client(ctx).describe_db_log_files(ident))
+    emit(ctx, "log_files", client(ctx).describe_db_log_files(ident, **zone))
 
 
 @main.command("download-db-log-file-portion")
@@ -297,11 +358,11 @@ def describe_db_log_files(ctx, ident):
               "`start` (in --output json) gives the one before it. Default: the end of the file.")
 @click.option("--max-bytes", type=click.IntRange(min=1), help="At most this much [default: 64 KiB; limit: 1 MiB].")
 @click.pass_context
-def download_db_log_file_portion(ctx, ident, name, before, max_bytes):
+def download_db_log_file_portion(ctx, ident, name, before, max_bytes, **zone):
     """Print the end of a log file, or an earlier portion of it: the text itself, unless --output json is given.
     Whole lines; passwords in ALTER ROLE ... PASSWORD '...' statements are masked."""
     from click.core import ParameterSource
-    portion = client(ctx).download_db_log_file_portion(ident, name, before, max_bytes)
+    portion = client(ctx).download_db_log_file_portion(ident, name, before, max_bytes, **zone)
     asked = ctx.find_root().get_parameter_source("output") != ParameterSource.DEFAULT   # json is only the default
     if asked and ctx.obj["output"] == "json":
         emit(ctx, "log_file", portion)
@@ -314,11 +375,11 @@ def download_db_log_file_portion(ctx, ident, name, before, max_bytes):
 @click.option("--lines", type=click.IntRange(min=0), help="Start with this many of the last lines "
               "[default: 200; limit: 2,000].")
 @click.pass_context
-def tail_db_log_file(ctx, ident, lines):
+def tail_db_log_file(ctx, ident, lines, **zone):
     """Follow a PostgreSQL database's log: its last lines, then each new one as it's written, until Ctrl-C.
     Passwords in ALTER ROLE ... PASSWORD '...' statements are masked."""
     import websocket
-    ws = client(ctx).tail_db_log_file(ident, lines)
+    ws = client(ctx).tail_db_log_file(ident, lines, **zone)
     out = sys.stdout.buffer
     try:
         while True:
@@ -352,7 +413,7 @@ def tail_db_log_file(ctx, ident, lines):
 @click.pass_context
 def open_db_instance_console(ctx, ident):
     """The database's SQL client in this terminal: psql as the master user (PostgreSQL), mariadb as root (MariaDB),
-    SQL*Plus as SYSDBA in FREEPDB1 (Oracle 26ai Free) or sqlcmd (SQL Server 2025 Express). No password, client or open
+    SQL*Plus as SYSDBA in the pluggable database (Oracle 26ai Free) or sqlcmd (SQL Server 2025 Standard). No password, client or open
     port needed: it goes through the API."""
     _terminal("open-db-instance-console", lambda cols, rows: client(ctx).open_db_instance_console(ident, cols, rows))
 
@@ -783,11 +844,10 @@ def describe_usage(ctx, month, plan):
     saving = f"  you save {pct}%" if pct > 0 else ""
     click.echo(f"\n{u['team']} {u['month']} ({u['plan']}): Total: {_money(t['cost'])}  "
                f"AWS RDS: {_money(t['aws_cost'])} for {_money(t['compared_cost'])} of it{saving}")
-    n = len(u.get("missing_hours") or [])
-    if n == 1:
-        click.echo("1 hour has no usage recorded; the totals leave it out.")
-    elif n:
-        click.echo(f"{n} hours have no usage recorded; the totals leave them out.")
+    e = len(u.get("estimated_hours") or [])
+    if e:
+        click.echo(f"{e} hour{'s were' if e != 1 else ' was'} estimated from the hours around "
+                   f"{'them' if e != 1 else 'it'}.")
     click.echo(f"AWS RDS: {u['aws']['region']} on-demand, Single-AZ, prices checked {u['aws']['checked_at']}.")
 
 
@@ -802,6 +862,126 @@ def describe_team_usage(ctx, month, plan):
         emit(ctx, "usage", u)
     else:
         emit(ctx, "team_usage", u["teams"])
+
+
+@main.command("describe-invoices")
+@team_opt
+@month_opt
+@click.option("--all", "all_teams", is_flag=True, help="Every team's invoices. Administrators only.")
+@click.pass_context
+def describe_invoices(ctx, month, all_teams):
+    """A team's sample invoices (--team, else your own team), newest first, and the month so far as a draft. Nothing is
+    charged: they show what the usage would cost beside the same on AWS RDS."""
+    out = client(ctx).describe_invoices(team=ctx.obj.get("team"), month=month, all_teams=all_teams)
+    if ctx.obj["output"] == "json":
+        emit(ctx, "invoices", out)
+        return
+    draft = out.get("draft")
+    rows = ([{**draft, "number": "draft"}] if draft and not month else []) + out["invoices"]
+    emit(ctx, "invoices", rows)
+
+
+@main.command("describe-invoice")
+@click.argument("number")
+@team_opt
+@click.pass_context
+def describe_invoice(ctx, number):
+    """One sample invoice by NUMBER (INV-202612-0001), or `draft` for the month so far, with its lines. Nothing is
+    due: it is a sample."""
+    inv = client(ctx).describe_invoice(number, team=ctx.obj.get("team"))
+    if ctx.obj["output"] == "json":
+        emit(ctx, "invoice", inv)
+        return
+    emit(ctx, "usage_lines", inv["doc"]["lines"])
+    if ctx.obj["output"] == "text":   # text is for scripts: the lines alone
+        return
+    doc, t = inv["doc"], inv["doc"]["totals"]
+    pct = int(t.get("saving_pct") or 0)
+    click.echo(f"\n{inv['number'] or 'Draft'}: {inv['team']} {inv['month']} ({inv['plan']}): Total: "
+               f"{_money(t['cost'])}  AWS RDS: {_money(t['aws_cost'])} for {_money(t['compared_cost'])} of it"
+               + (f"  you save {pct}%" if pct > 0 else ""))
+    p = doc.get("projection")
+    if p:
+        click.echo(f"A full month at the current usage (the last {p['window']['hours']} hours, scaled to 730): "
+                   f"{_money(p['totals']['cost'])}  AWS RDS: {_money(p['totals']['aws_cost'])}")
+    e = len(doc.get("estimated_hours") or [])
+    if e:
+        click.echo(f"{e} hour{'s were' if e != 1 else ' was'} estimated from the hours around "
+                   f"{'them' if e != 1 else 'it'}.")
+    click.echo(f"AWS RDS: {doc['aws']['region']} on-demand, Single-AZ, prices checked {doc['aws']['checked_at']}.")
+    click.echo("This is a sample invoice from OpenRDS IO. It shows what this usage would cost; nothing is charged or due.")
+
+
+@main.command("run-invoice-pass")
+@click.option("--as-of", help="The time to run it as of, in UTC, e.g. 2027-01-02T03:00:00Z (default: now).")
+@click.pass_context
+def run_invoice_pass(ctx, as_of):
+    """Dev and lab installs only (testing: clock: true in openrds.yaml): run the month-end invoice pass as of another
+    time, to see a month's invoices issued without waiting. Administrators only."""
+    emit(ctx, "invoice_pass", client(ctx).run_invoice_pass(as_of))
+
+
+@main.command("describe-billing")
+@team_opt
+@click.pass_context
+def describe_billing(ctx):
+    """A team's free credits and this month's spend (--team, else your own team), its card, tier and state."""
+    b = client(ctx).describe_billing(team=ctx.obj.get("team"))
+    if ctx.obj["output"] != "table":
+        emit(ctx, "billing", b)
+        return
+    c, mo = b["credits"], b["month"]
+    click.echo(f"{b['team']}: {b['state']}" + (f" ({b['reason']})" if b.get("reason") else ""))
+    click.echo(f"Free credits: {_money(c['left'])} left of {_money(c['granted'])}"
+               + (f", expiring {c['expires_at'][:10]}" if c.get("expires_at") else ""))
+    limit = f" of {_money(mo['limit'])} without a card" if mo.get("limit") is not None else ""
+    click.echo(f"This month ({mo['month']}): {_money(mo['cost'])}{limit}")
+    card = b.get("card")
+    click.echo(f"Card: {card['brand']} ending {card['last4']}" if card else "Card: none")
+    t = b["tier"]
+    click.echo(f"Tier: {t['name']}: up to {t['databases']} databases, {t['machines']} machines, "
+               f"{t['max_size']} size, {t['max_storage_gib']} GiB")
+    if b.get("hold"):
+        click.echo(f"On hold since {b['hold']['at']}: running resources were stopped; add a card in the console.")
+
+
+@main.command("grant-credits")
+@click.option("--team-name", "team_name", required=True, help="The team to give credits to.")
+@click.option("--amount", type=float, required=True, help="Dollars.")
+@click.option("--days", type=int, default=90, show_default=True, help="Days from now until they expire.")
+@click.pass_context
+def grant_credits(ctx, team_name, amount, days):
+    """Give a team free credits. Administrators only."""
+    emit(ctx, "grant", client(ctx).grant_credits(team_name, amount, days))
+
+
+@main.command("remove-card")
+@team_opt
+@click.pass_context
+def remove_card(ctx):
+    """Take a team's card off (--team, else your own team). It is back to the no-card limits, and may be put on hold
+    at the next hourly check. Cards are added in the console."""
+    emit(ctx, "billing_card", client(ctx).remove_card(team=ctx.obj.get("team")))
+
+
+@main.command("add-test-card")
+@click.option("--team-name", "team_name", required=True, help="The team to give the card to.")
+@click.option("--last4", default="4242", show_default=True, help="The card's last four digits.")
+@click.option("--brand", default="visa", show_default=True)
+@click.option("--fingerprint", default=None, help="The same fingerprint on two teams is the same card.")
+@click.pass_context
+def add_test_card(ctx, team_name, last4, brand, fingerprint):
+    """Give a team a card without a browser, as a checked card's callback would. Administrators only, on an install
+    whose payment provider is the fake one (dev and labs)."""
+    emit(ctx, "event", client(ctx).add_test_card(team_name, last4, brand, fingerprint))
+
+
+@main.command("run-billing-pass")
+@click.pass_context
+def run_billing_pass(ctx):
+    """Run the hourly billing check now: credits granted, emails sent, teams put on hold or let go. Administrators
+    only. Prints each team's state."""
+    emit(ctx, "billing_pass", client(ctx).run_billing_pass())
 
 
 @main.command("delete-team")
@@ -980,7 +1160,7 @@ def _key_opts(f):
 @main.command("create-system-container")
 @team_opt
 @sc_opt
-@click.option("--location", required=True, help="Target location (see describe-locations).")
+@location_opt
 @click.option("--image", default="debian/13", show_default=True,
               help="See describe-orderable-container-options.")
 @click.option("--container-class", default="sc.micro", show_default=True)
@@ -1048,11 +1228,12 @@ def describe_system_container_metrics(ctx, ident, period):
 
 
 @main.command("describe-orderable-container-options")
-@click.option("--location", required=True)
+@location_opt
 @click.pass_context
 def describe_orderable_containers(ctx, location):
     """The images, container classes and storage limits a location offers."""
-    emit(ctx, "orderable_system_container_options", client(ctx).describe_orderable_container_options(location))
+    emit(ctx, "orderable_system_container_options",
+         client(ctx).describe_orderable_container_options(_location_or_default(ctx, location)))
 
 
 @main.command("create-system-container-snapshot")
@@ -1341,6 +1522,217 @@ def describe_locations(ctx, health):
     emit(ctx, "locations", client(ctx).describe_locations(health))
 
 
+HOSTING = click.Choice(["OPENRDS", "PRIVATE", "AWS", "HETZNER", "OTHER"])
+
+
+@main.command("describe-location")
+@click.option("--location", required=True)
+@click.pass_context
+def describe_location(ctx, location):
+    """One location with its hosts and what is in it (administrators)."""
+    emit(ctx, "location", client(ctx).describe_location(location))
+
+
+@main.command("create-location")
+@click.option("--location", required=True, help="Its name: lowercase letters, digits and '-'.")
+@click.option("--trust-token", required=True, help="From `incus config trust add openrds-<name>` on the Incus server.")
+@click.option("--metro", required=True, help="Where it is: an IATA code (see describe-metros).")
+@click.option("--hosting", type=HOSTING, required=True, help="What it runs on.")
+@click.option("--hosting-region", default="", help="The provider's own name for the region, if any.")
+@click.option("--description", default="")
+@click.option("--multi-az", is_flag=True, help="The cluster offers Multi-AZ (three members).")
+@click.option("--endpoint", default=None, help="https://host:8443, when the token's addresses can't be reached.")
+@click.pass_context
+def create_location(ctx, location, trust_token, metro, hosting, hosting_region, description, multi_az, endpoint):
+    """Add an Incus server or cluster as a location, with a trust token (administrators)."""
+    body = dict(location=location, trust_token=trust_token, metro=metro, hosting=hosting, hosting_region=hosting_region,
+                description=description, multi_az=multi_az)
+    if endpoint:
+        body["endpoint"] = endpoint
+    emit(ctx, "location", client(ctx).create_location(**body))
+
+
+@main.command("modify-location")
+@click.option("--location", required=True)
+@click.option("--metro", default=None)
+@click.option("--hosting", type=HOSTING, default=None)
+@click.option("--hosting-region", default=None)
+@click.option("--description", default=None)
+@click.option("--multi-az/--no-multi-az", default=None)
+@click.pass_context
+def modify_location(ctx, location, **changes):
+    """Change a console location (administrators); the file's are changed in openrds.yaml."""
+    emit(ctx, "location", client(ctx).modify_location(location, **{k: v for k, v in changes.items() if v is not None}))
+
+
+@main.command("delete-location")
+@click.option("--location", required=True)
+@click.pass_context
+def delete_location(ctx, location):
+    """Delete a location with nothing in it (administrators); one with things in it is detached instead."""
+    emit(ctx, "location", client(ctx).delete_location(location))
+
+
+@main.command("detach-location")
+@click.option("--location", required=True)
+@click.pass_context
+def detach_location(ctx, location):
+    """Let go of a location and leave everything running in it; prints what is there, to run by hand (administrators)."""
+    emit(ctx, "location", client(ctx).detach_location(location))
+
+
+@main.command("describe-location-inventory")
+@click.option("--location", required=True)
+@click.pass_context
+def describe_location_inventory(ctx, location):
+    """What a location holds: each database and machine, its instance names, endpoint and port (administrators)."""
+    emit(ctx, "inventory", client(ctx).describe_location_inventory(location))
+
+
+@main.command("describe-cloud-accounts")
+@click.pass_context
+def describe_cloud_accounts(ctx):
+    """The cloud accounts, without their keys (administrators)."""
+    emit(ctx, "cloud_accounts", client(ctx).describe_cloud_accounts())
+
+
+@main.command("create-cloud-account")
+@click.option("--name", required=True, help="Lowercase letters, digits and '-'.")
+@click.option("--provider", type=click.Choice(["aws", "hetzner"]), required=True)
+@click.option("--access-key", prompt=True, help="The cloud's access key id.")
+@click.option("--secret-key", prompt=True, hide_input=True,
+              help="Its secret; `-` reads it from standard input. It is checked, sealed and never shown again.")
+@click.option("--region", "regions", multiple=True, help="A region it may be used in (default us-east-1).")
+@click.pass_context
+def create_cloud_account(ctx, name, provider, access_key, secret_key, regions):
+    """Add a cloud account (administrators)."""
+    if secret_key == "-":
+        secret_key = sys.stdin.readline().rstrip("\n")
+    body = dict(name=name, provider=provider, access_key=access_key, secret_key=secret_key)
+    if regions:
+        body["regions"] = list(regions)
+    emit(ctx, "cloud_account", client(ctx).create_cloud_account(**body))
+
+
+@main.command("check-cloud-account")
+@click.option("--name", required=True)
+@click.pass_context
+def check_cloud_account(ctx, name):
+    """Check that an account's keys still work (administrators)."""
+    emit(ctx, "check", client(ctx).check_cloud_account(name))
+
+
+@main.command("delete-cloud-account")
+@click.option("--name", required=True)
+@click.pass_context
+def delete_cloud_account(ctx, name):
+    """Remove a cloud account that has no hosts (administrators)."""
+    emit(ctx, "cloud_account", client(ctx).delete_cloud_account(name))
+
+
+@main.command("describe-cloud-options")
+@click.option("--account", required=True)
+@click.option("--region", required=True)
+@click.pass_context
+def describe_cloud_options(ctx, account, region):
+    """The sizes of an account in a region with their hourly price, and the image (administrators)."""
+    emit(ctx, "options", client(ctx).describe_cloud_options(account, region))
+
+
+@main.command("describe-cloud-hosts")
+@click.pass_context
+def describe_cloud_hosts(ctx):
+    """The cloud hosts; machines tagged for OpenRDS that it has no record of are named after them (administrators)."""
+    got = client(ctx).describe_cloud_hosts()
+    emit(ctx, "cloud_hosts", got["cloud_hosts"])
+    if got.get("orphans") and ctx.obj["output"] != "json":
+        click.echo("\nAt the cloud, tagged for OpenRDS but with no record here:", err=True)
+        for o in got["orphans"]:
+            click.echo(f"  {o['account']} {o['region']} {o['id']} {o['name']}", err=True)
+
+
+@main.command("describe-cloud-host")
+@click.option("--host", required=True, help="Its id (see describe-cloud-hosts).")
+@click.pass_context
+def describe_cloud_host(ctx, host):
+    """One cloud host: its state, and why it failed if it did (administrators)."""
+    emit(ctx, "cloud_host", client(ctx).describe_cloud_host(host))
+
+
+@main.command("create-cloud-hosts")
+@click.option("--account", required=True)
+@click.option("--region", required=True)
+@click.option("--size", required=True, help="See describe-cloud-options.")
+@click.option("--name", required=True, help="The location's name; hosts are NAME-1 (to NAME-3).")
+@click.option("--count", type=click.Choice(["1", "3"]), default="1", help="3 make a Multi-AZ cluster, one per zone.")
+@click.option("--metro", default=None, help="Default: the region's.")
+@click.option("--description", default="")
+@click.option("--yes", is_flag=True, help="Don't ask: the price is shown first, and billing starts at once.")
+@click.pass_context
+def create_cloud_hosts(ctx, account, region, size, name, count, metro, description, yes):
+    """Make one cloud host, or three that form a Multi-AZ cluster, and enrol them as a location (administrators)."""
+    c = client(ctx)
+    chosen = next((s for s in c.describe_cloud_options(account, region)["sizes"] if s["name"] == size), None)
+    if chosen and chosen["hourly"] is not None and (not yes or ctx.obj["output"] != "json"):
+        total = chosen["hourly"] * int(count)
+        click.echo(f"{count} x {size} at {account} in {region}: ${total:.4f} per hour"
+                   + (" (an estimate)" if chosen["price_estimated"] else "") + f", about ${total * 730:.2f} a month.",
+                   err=True)
+    if not yes:
+        click.confirm("Create them and start paying for them?", abort=True)
+    body = dict(account=account, region=region, size=size, name=name, count=int(count), description=description)
+    if metro:
+        body["metro"] = metro
+    got = c.create_cloud_hosts(**body)
+    emit(ctx, "cloud_hosts", got["hosts"])
+
+
+@main.command("retry-cloud-host")
+@click.option("--host", required=True, help="Its id (see describe-cloud-hosts).")
+@click.pass_context
+def retry_cloud_host(ctx, host):
+    """Try a failed host's set-up again (administrators)."""
+    emit(ctx, "cloud_host", client(ctx).retry_cloud_host(host))
+
+
+@main.command("delete-cloud-host")
+@click.option("--host", required=True, help="Its id (see describe-cloud-hosts).")
+@click.option("--confirm", default="", help="Its name, or its cluster's: the host, and what was made for it, is "
+                                            "destroyed and cannot be got back.")
+@click.pass_context
+def delete_cloud_host(ctx, host, confirm):
+    """Destroy a cloud host (a cluster's three together) and everything made for it (administrators)."""
+    emit(ctx, "cloud_host", client(ctx).delete_cloud_host(host, confirm))
+
+
+@main.command("describe-metros")
+@click.pass_context
+def describe_metros(ctx):
+    """Every metro (an IATA code: NYC, LON), where it is, and the locations placed in it."""
+    emit(ctx, "metros", client(ctx).describe_metros())
+
+
+@main.command("create-metro")
+@click.option("--metro", required=True, help="IATA code; a city with several airports takes its metro code (NYC, LON).")
+@click.option("--name", required=True)
+@click.option("--country", required=True, help="ISO 3166-1 code, e.g. US.")
+@click.option("--latitude", type=float, required=True, help="The airport's.")
+@click.option("--longitude", type=float, required=True, help="The airport's.")
+@click.pass_context
+def create_metro(ctx, metro, name, country, latitude, longitude):
+    """Add a metro (administrators)."""
+    emit(ctx, "metro", client(ctx).create_metro(metro=metro, name=name, country=country, latitude=latitude,
+                                                longitude=longitude))
+
+
+@main.command("delete-metro")
+@click.option("--metro", required=True)
+@click.pass_context
+def delete_metro(ctx, metro):
+    """Remove a metro that no location names (administrators)."""
+    emit(ctx, "metro", client(ctx).delete_metro(metro))
+
+
 @main.command("describe-db-engine-versions")
 @click.option("--location")
 @click.pass_context
@@ -1348,13 +1740,23 @@ def describe_engine_versions(ctx, location):
     emit(ctx, "db_engine_versions", client(ctx).describe_db_engine_versions(location))
 
 
+@main.command("describe-db-extensions")
+@click.option("--engine-version", required=True, help="A PostgreSQL major, such as 19.")
+@click.pass_context
+def describe_db_extensions(ctx, engine_version):
+    """The extensions a PostgreSQL version offers, and the libraries to preload (shared_preload_libraries in a
+    parameter group) for the ones that need it."""
+    emit(ctx, "db_extensions", client(ctx).describe_db_extensions(engine_version))
+
+
 @main.command("describe-orderable-db-instance-options")
-@click.option("--location", required=True)
+@location_opt
 @click.option("--engine", type=click.Choice(["postgres", "oracle", "mariadb", "sqlserver"]), default="postgres",
               show_default=True)
 @click.pass_context
 def describe_orderable(ctx, location, engine):
-    emit(ctx, "orderable_db_instance_options", client(ctx).describe_orderable_db_instance_options(location, engine))
+    emit(ctx, "orderable_db_instance_options",
+         client(ctx).describe_orderable_db_instance_options(_location_or_default(ctx, location), engine))
 
 
 @main.command("describe-events")

@@ -165,6 +165,56 @@ class OpenRDSClient:
         """Every team's month in totals, for superusers; each under its own plan, or `plan`."""
         return self._req("GET", "/v1/usage/teams", params={"month": month, "plan": plan})["usage"]
 
+    # sample invoices (openrds-api's GET /v1/invoices): a team's closed months, priced once, and the month so far
+    def describe_invoices(self, team: Optional[str] = None, month: Optional[str] = None,
+                          all_teams: bool = False) -> dict:
+        """`team`'s stored invoices, newest first, with the month in progress as `draft` (None: the caller's own team).
+        `all_teams`: every team's, for superusers; `month` narrows to one month."""
+        return self._req("GET", "/v1/invoices", params={"team": team, "month": month,
+                                                        "all": "1" if all_teams else None})
+
+    def describe_invoice(self, number: str, team: Optional[str] = None) -> dict:
+        """One invoice with its document; `number` "draft" is the month in progress, priced now."""
+        if number == "draft":
+            return self._req("GET", "/v1/invoices/draft", params={"team": team})["invoice"]
+        return self._req("GET", f"/v1/invoices/{number}")["invoice"]
+
+    def run_invoice_pass(self, as_of: Optional[str] = None) -> dict:
+        """The month-end invoice pass as of `as_of` (now when None): the test clock of a dev or lab install
+        (testing: clock: true), for administrators."""
+        return self._req("POST", "/v1/invoice-pass", json={"as_of": as_of} if as_of else {})
+
+    # free credits and the card gate
+    def describe_billing(self, team: Optional[str] = None) -> dict:
+        """`team`'s free credits, this month's spend against the no-card limit, its card, tier and state (None: the
+        caller's own team)."""
+        return self._req("GET", "/v1/billing", params={"team": team})["billing"]
+
+    def grant_credits(self, team: str, amount: float, days: int = 90) -> dict:
+        """Credits for `team`, `amount` dollars for `days` from now: superusers."""
+        return self._req("POST", "/v1/billing/grants", json={"team_name": team, "amount": amount, "days": days})["grant"]
+
+    def start_card_check(self, team: Optional[str] = None) -> dict:
+        """Begin adding a card to `team`: the provider, its publishable key and the client secret the browser
+        confirms the card with. The card is the team's once the provider calls the API back."""
+        return self._req("POST", "/v1/billing/card", params={"team": team})["card_check"]
+
+    def remove_card(self, team: Optional[str] = None) -> dict:
+        """Take `team`'s card off; it is back to the no-card limits."""
+        return self._req("DELETE", "/v1/billing/card", params={"team": team})["billing_card"]
+
+    def add_test_card(self, team: str, last4: str = "4242", brand: str = "visa",
+                      fingerprint: Optional[str] = None) -> dict:
+        """A card for `team` without a browser: administrators, on an install with the fake payment provider."""
+        body = {"team_name": team, "last4": last4, "brand": brand}
+        if fingerprint:
+            body["fingerprint"] = fingerprint
+        return self._req("POST", "/v1/billing/test-card", json=body)["event"]
+
+    def run_billing_pass(self) -> dict:
+        """The hourly billing check now (grants, emails, holds): administrators. {team: state}."""
+        return self._req("POST", "/v1/billing-pass")["teams"]
+
     # personal tokens: the caller's own
     def whoami(self) -> dict:
         return self._req("GET", "/v1/whoami")
@@ -407,17 +457,25 @@ class OpenRDSClient:
     def describe_db_instance_metrics(self, ident: str, period: str = "15m") -> dict:
         return self._req("GET", f"/v1/db-instances/{ident}/metrics", params={"period": period})["metrics"]
 
-    def describe_db_log_files(self, ident: str) -> list[dict]:
+    def describe_db_creation_log(self, ident: str, after: int = 0) -> dict:
+        """What the database's create has printed from byte `after` on: text, next_offset (pass it as `after` next)
+        and done (the create has ended; the log stays)."""
+        return self._req("GET", f"/v1/db-instances/{ident}/creation-log", params={"after": after})["creation_log"]
+
+    def describe_db_log_files(self, ident: str, availability_zone: Optional[str] = None) -> list[dict]:
         """A PostgreSQL instance's log files, the one being written first."""
-        return self._req("GET", f"/v1/db-instances/{ident}/log-files")["log_files"]
+        return self._req("GET", f"/v1/db-instances/{ident}/log-files",
+                         params={"availability_zone": availability_zone})["log_files"]
 
     def download_db_log_file_portion(self, ident: str, name: str, before: Optional[int] = None,
-                                     max_bytes: Optional[int] = None) -> dict:
+                                     max_bytes: Optional[int] = None,
+                                     availability_zone: Optional[str] = None) -> dict:
         """The end of a log file, or the portion ending at byte `before`: pass a portion's `start` to read the one
         before it. `text` starts at a line start."""
         import urllib.parse
         return self._req("GET", f"/v1/db-instances/{ident}/log-files/{urllib.parse.quote(name, safe='')}",
-                         params={"before": before, "max_bytes": max_bytes})["log_file"]
+                         params={"before": before, "max_bytes": max_bytes,
+                                 "availability_zone": availability_zone})["log_file"]
 
     def modify_db_instance(self, ident: str, **kw) -> dict:
         return self._req("PATCH", f"/v1/db-instances/{ident}", json=kw)["db_instance"]
@@ -503,16 +561,17 @@ class OpenRDSClient:
         return self._open_console(f"/v1/system-containers/{urllib.parse.quote(ident)}/console", cols, rows)
 
     def open_db_instance_console(self, ident: str, cols: int = 80, rows: int = 24):
-        """The database's SQL client: psql as the master user, or SQL*Plus as SYSDBA in FREEPDB1."""
+        """The database's SQL client: psql as the master user, or SQL*Plus as SYSDBA in the pluggable database."""
         import urllib.parse
         return self._open_console(f"/v1/db-instances/{urllib.parse.quote(ident)}/console", cols, rows)
 
-    def tail_db_log_file(self, ident: str, lines: Optional[int] = None):
+    def tail_db_log_file(self, ident: str, lines: Optional[int] = None, availability_zone: Optional[str] = None):
         """Follow a PostgreSQL database's log: a websocket-client connection that sends the last `lines` lines (200
         by default, 2,000 at most), then each new line, as binary frames; then {"t": "x"} if it ends."""
         import urllib.parse
         return self._open_console(f"/v1/db-instances/{urllib.parse.quote(ident)}/log-files/tail",
-                                  params={} if lines is None else {"lines": lines})
+                                  params={k: v for k, v in (("lines", lines), ("availability_zone", availability_zone))
+                                          if v is not None})
 
     def describe_orderable_container_options(self, location: str) -> dict:
         return self._req("GET", f"/v1/locations/{location}/orderable-container-options")[
@@ -578,8 +637,75 @@ class OpenRDSClient:
     def describe_locations(self, health: bool = False) -> list[dict]:
         return self._req("GET", "/v1/locations", params={"health": health})["locations"]
 
+    # locations an administrator adds, sees, changes, deletes and detaches (the file's are shown, and locked)
+    def describe_location(self, name: str) -> dict:
+        return self._req("GET", f"/v1/locations/{name}")["location"]
+
+    def create_location(self, **kw) -> dict:
+        return self._req("POST", "/v1/locations", json=kw)["location"]
+
+    def modify_location(self, name: str, **kw) -> dict:
+        return self._req("PATCH", f"/v1/locations/{name}", json=kw)["location"]
+
+    def delete_location(self, name: str) -> dict:
+        return self._req("DELETE", f"/v1/locations/{name}")["location"]
+
+    def detach_location(self, name: str) -> dict:
+        return self._req("POST", f"/v1/locations/{name}/detach")["location"]
+
+    def describe_location_inventory(self, name: str) -> dict:
+        return self._req("GET", f"/v1/locations/{name}/inventory")["inventory"]
+
+    # cloud accounts and the hosts made at them (administrators)
+    def describe_cloud_accounts(self) -> list[dict]:
+        return self._req("GET", "/v1/cloud-accounts")["cloud_accounts"]
+
+    def create_cloud_account(self, **kw) -> dict:
+        return self._req("POST", "/v1/cloud-accounts", json=kw)["cloud_account"]
+
+    def check_cloud_account(self, name: str) -> dict:
+        return self._req("POST", f"/v1/cloud-accounts/{name}/check")["check"]
+
+    def delete_cloud_account(self, name: str) -> dict:
+        return self._req("DELETE", f"/v1/cloud-accounts/{name}")["cloud_account"]
+
+    def describe_cloud_options(self, account: str, region: str) -> dict:
+        return self._req("GET", f"/v1/cloud-accounts/{account}/options", params={"region": region})["options"]
+
+    def describe_cloud_hosts(self) -> dict:
+        return self._req("GET", "/v1/cloud-hosts")
+
+    def describe_cloud_host(self, host: str) -> dict:
+        return self._req("GET", f"/v1/cloud-hosts/{host}")["cloud_host"]
+
+    def create_cloud_hosts(self, **kw) -> dict:
+        return self._req("POST", "/v1/cloud-hosts", json=kw)
+
+    def retry_cloud_host(self, host: str) -> dict:
+        return self._req("POST", f"/v1/cloud-hosts/{host}/retry")["cloud_host"]
+
+    def delete_cloud_host(self, host: str, confirm: str) -> dict:
+        return self._req("DELETE", f"/v1/cloud-hosts/{host}", params={"confirm": confirm})["cloud_host"]
+
+    # metros: where locations are (IATA codes); writes are an administrator's
+    def describe_metros(self) -> list[dict]:
+        return self._req("GET", "/v1/metros")["metros"]
+
+    def create_metro(self, **kw) -> dict:
+        return self._req("POST", "/v1/metros", json=kw)["metro"]
+
+    def delete_metro(self, code: str) -> dict:
+        return self._req("DELETE", f"/v1/metros/{code}")["metro"]
+
     def describe_db_engine_versions(self, location: Optional[str] = None) -> list[dict]:
         return self._req("GET", "/v1/engine-versions", params={"location": location})["db_engine_versions"]
+
+    def describe_db_extensions(self, engine_version: str) -> list[dict]:
+        """The extensions a PostgreSQL major offers: name, the library to preload (or None) and whether it is needed."""
+        for v in self.describe_db_engine_versions():
+            if v.get("engine") == "postgres" and v.get("engine_version") == str(engine_version):
+                return v.get("extensions", [])
+        return []
 
     def describe_orderable_db_instance_options(self, location: str, engine: str = "postgres") -> list[dict]:
         return self._req("GET", f"/v1/locations/{location}/orderable-instance-options", params={"engine": engine})[
