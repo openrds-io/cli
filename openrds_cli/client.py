@@ -28,11 +28,13 @@ class OpenRDSClientError(Exception):
 # creates are not here; nor is a fetch of one resource by its name.
 TEAM_CREATES = frozenset({"/v1/db-instances", "/v1/db-parameter-groups", "/v1/secrets/ssh-keys", "/v1/system-containers",
                           "/v1/buckets",
+                          "/v1/data-managers",
                           })
 TEAM_LISTS = frozenset({"/v1/db-instances", "/v1/db-snapshots", "/v1/db-parameter-groups", "/v1/secrets/ssh-keys",
                         "/v1/system-containers", "/v1/system-container-snapshots", "/v1/backups",
                         "/v1/events", "/v1/operations", "/v1/activity",
                         "/v1/buckets", "/v1/bucket-keys",
+                        "/v1/data-managers",
                         })
 # A list about one resource (its snapshots, backups, events, operations or activity) is not narrowed by the team
 # default: the resource already says which team, and it may be another of the caller's.
@@ -489,6 +491,36 @@ class OpenRDSClient:
     def instance_action(self, ident: str, action: str, **kw) -> dict:
         return self._req("POST", f"/v1/db-instances/{ident}/actions/{action}", json=kw or None)["db_instance"]
 
+    # Data Managers: the console's calls; no `openrds` commands
+    def create_data_manager(self, **kw) -> dict:
+        return self._req("POST", "/v1/data-managers", json=kw)["data_manager"]
+
+    def describe_data_managers(self, ident: Optional[str] = None, location: Optional[str] = None) -> list[dict]:
+        if ident:
+            return [self._req("GET", f"/v1/data-managers/{ident}")["data_manager"]]
+        return self._req("GET", "/v1/data-managers", params={"location": location})["data_managers"]
+
+    def modify_data_manager(self, ident: str, **kw) -> dict:
+        return self._req("PATCH", f"/v1/data-managers/{ident}", json=kw)["data_manager"]
+
+    def delete_data_manager(self, ident: str) -> dict:
+        return self._req("DELETE", f"/v1/data-managers/{ident}")["data_manager"]
+
+    def data_manager_action(self, ident: str, action: str) -> dict:
+        return self._req("POST", f"/v1/data-managers/{ident}/actions/{action}")["data_manager"]
+
+    def get_data_manager_certificate(self, ident: str) -> dict:
+        return self._req("GET", f"/v1/data-managers/{ident}/certificate")
+
+    def describe_data_manager_creation_log(self, ident: str, after: int = 0) -> dict:
+        """What the Data Manager's create has printed from byte `after` on: text, next_offset (pass it as `after`
+        next) and done (the create has ended; the log stays until the Data Manager is deleted)."""
+        return self._req("GET", f"/v1/data-managers/{ident}/creation-log", params={"after": after})["creation_log"]
+
+    def describe_orderable_data_manager_options(self, location: str) -> dict:
+        return self._req("GET", f"/v1/locations/{location}/orderable-data-manager-options")[
+            "orderable_data_manager_options"]
+
     # system containers
     def create_system_container(self, **kw) -> dict:
         return self._req("POST", "/v1/system-containers", json=kw)["system_container"]
@@ -640,6 +672,13 @@ class OpenRDSClient:
     # locations an administrator adds, sees, changes, deletes and detaches (the file's are shown, and locked)
     def describe_location(self, name: str) -> dict:
         return self._req("GET", f"/v1/locations/{name}")["location"]
+
+    def warm_images(self, name: str, engines: Optional[list[str]] = None) -> dict:
+        """Queue the caching of a location's engine images (administrators); the images.warm operation."""
+        return self._req("POST", f"/v1/locations/{name}/warm-images", json={"engines": engines or None})["operation"]
+
+    def describe_image_warm_log(self, name: str, after: int = 0) -> dict:
+        return self._req("GET", f"/v1/locations/{name}/warm-images", params={"after": after})["image_warm_log"]
 
     def create_location(self, **kw) -> dict:
         return self._req("POST", "/v1/locations", json=kw)["location"]

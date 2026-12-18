@@ -155,6 +155,7 @@ openrds reboot-db-instance --db-instance-identifier orders
 | `delete-db-instance` | Delete it: name a final snapshot with `--final-db-snapshot-identifier`, or `--skip-final-snapshot` |
 | `create-db-instance-read-replica` | A read-only copy that follows the database (PostgreSQL) |
 | `promote-read-replica` | Turn a replica into a database of its own |
+| `failover-db-instance` | Fail a Multi-AZ database over to a standby, in `--target-availability-zone` or one the service picks |
 | `open-db-instance-console` | psql or SQL*Plus in this terminal |
 | `describe-db-instance-metrics` | CPU, memory, storage, connections and more, for the last 15 minutes to 3 hours |
 | `describe-db-log-files` | A PostgreSQL database's log files |
@@ -336,6 +337,15 @@ openrds delete-location --location lab-nyc                   # only when nothing
 A location with things in it can be **detached**: OpenRDS lets go of it, and every database and machine keeps running
 where it is, to be run by hand. `describe-location-inventory` lists them, with their instance names, endpoints and ports.
 Locations in `openrds.yaml` are shown too, but can only be changed there (deleting one detaches it).
+
+**Engine images.** A location caches each engine's image (MariaDB's and Oracle's are pulled from their registries)
+when it is added and whenever the server starts, so the first create there doesn't wait for a pull.
+`describe-orderable-db-instance-options` shows each engine's `image_state` (`ready`, `preparing` or `not_cached`), and
+`warm-images` caches them now:
+
+```bash
+openrds warm-images --location lab-nyc --wait               # every engine's; --engine oracle for one
+```
 
 ```bash
 openrds detach-location --location lab-nyc

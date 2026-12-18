@@ -42,7 +42,7 @@ TABLES = {
     "db_engine_versions": ["engine", "engine_version", "db_parameter_group_family", "default", "locations"],
     "db_extensions": ["name", "preload_library", "preload_required", "create"],
     "orderable_db_instance_options": ["instance_class", "vcpu", "memory_gib", "provider_sku", "multi_az_capable",
-                                      "read_replica_capable", "engine_versions"],
+                                      "read_replica_capable", "engine_versions", "image_state"],
     "events": ["date", "source_type", "source_identifier", "message"],
     "log_files": ["name", "size", "last_written"],
     "system_containers": ["system_container_identifier", "team", "location", "status", "image", "container_class",
@@ -318,7 +318,19 @@ _action_cmd("stop-db-instance", "stop", "Stop an instance.")
 _action_cmd("promote-read-replica", "promote", "Promote a read replica to a standalone instance.")
 
 
+@main.command("failover-db-instance")
+@ident_opt
+@click.option("--target-availability-zone", help="Move the primary to the standby in this zone "
+              "(default: the service picks one). Multi-AZ databases only.")
+@click.pass_context
+def failover_db_instance(ctx, ident, target_availability_zone):
+    """Fail a Multi-AZ database over: a standby becomes the primary, and the endpoint follows."""
+    emit(ctx, "db_instance", client(ctx).instance_action(ident, "failover",
+                                                         target_availability_zone=target_availability_zone))
 
+
+availability_zone_opt = click.option("--availability-zone", help="A Multi-AZ database's node, by zone; "
+                                     "default: the primary's")
 
 
 @main.command("describe-db-creation-log")
@@ -345,6 +357,7 @@ def describe_db_creation_log(ctx, ident, follow):
 
 @main.command("describe-db-log-files")
 @ident_opt
+@availability_zone_opt
 @click.pass_context
 def describe_db_log_files(ctx, ident, **zone):
     """A PostgreSQL database's log files: the one being written, then the weeks before (the oldest compressed)."""
@@ -357,6 +370,7 @@ def describe_db_log_files(ctx, ident, **zone):
 @click.option("--before", type=click.IntRange(min=0), help="Read the portion that ends at this byte: a portion's "
               "`start` (in --output json) gives the one before it. Default: the end of the file.")
 @click.option("--max-bytes", type=click.IntRange(min=1), help="At most this much [default: 64 KiB; limit: 1 MiB].")
+@availability_zone_opt
 @click.pass_context
 def download_db_log_file_portion(ctx, ident, name, before, max_bytes, **zone):
     """Print the end of a log file, or an earlier portion of it: the text itself, unless --output json is given.
@@ -374,6 +388,7 @@ def download_db_log_file_portion(ctx, ident, name, before, max_bytes, **zone):
 @ident_opt
 @click.option("--lines", type=click.IntRange(min=0), help="Start with this many of the last lines "
               "[default: 200; limit: 2,000].")
+@availability_zone_opt
 @click.pass_context
 def tail_db_log_file(ctx, ident, lines, **zone):
     """Follow a PostgreSQL database's log: its last lines, then each new one as it's written, until Ctrl-C.
@@ -1757,6 +1772,33 @@ def describe_db_extensions(ctx, engine_version):
 def describe_orderable(ctx, location, engine):
     emit(ctx, "orderable_db_instance_options",
          client(ctx).describe_orderable_db_instance_options(_location_or_default(ctx, location), engine))
+
+
+@main.command("warm-images")
+@location_opt
+@click.option("--engine", "engines", multiple=True, type=click.Choice(["postgres", "oracle", "mariadb", "sqlserver"]),
+              help="Only this engine's image (repeat for more). Default: every engine's.")
+@click.option("--wait", is_flag=True, help="Print the warm-up as it runs, until it has ended.")
+@click.pass_context
+def warm_images(ctx, location, engines, wait):
+    """Cache a location's engine images now, so a first create there doesn't wait for a pull (administrators). It
+    also runs on its own when a location is added and when the server starts."""
+    c, name = client(ctx), _location_or_default(ctx, location)
+    after = c.describe_image_warm_log(name)["next_offset"] if wait else 0
+    op = c.warm_images(name, list(engines))
+    if not wait:
+        emit(ctx, "operation", op)
+        return
+    while True:
+        got = c.describe_image_warm_log(name, after)
+        click.echo(got["text"], nl=False)
+        after = got["next_offset"]
+        if got["done"]:
+            break
+        time.sleep(2)
+    final = c.get_operation(op["operation_id"])
+    if final["state"] == "failed":
+        raise click.ClickException(f"warm-up failed: {final.get('error') or 'see the log above'}")
 
 
 @main.command("describe-events")
